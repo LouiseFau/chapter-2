@@ -29,7 +29,11 @@
 #'     (iv) check fof VIF in the selected model
 #'
 #' (5) print summary results for both dataset (coefficient HFI, log odds, and 
-#' log odd CI) 
+#' log odd CI)
+#' 
+#' (6) model validation 
+#' 
+#' (7) statistical power for feeding and resting 
 #' -----------------------------------------------------------------------------
 
 
@@ -42,6 +46,8 @@ library(ggplot2)
 library(lme4)
 library(gt)         # for ploting results
 library(htmltools)  # for ploting results
+library(DHARMa)     # for model residuals
+library(spdep)
 
 
 # acc and gps data weighted and standardized data ----
@@ -1081,3 +1087,236 @@ transition_probability_gt_60 <- transition_probability_table_data_60 %>%
 print(transition_probability_gt_60)
 gt::gtsave(transition_probability_gt_60,file.path(results_directory_60,"TABLE_4_transition_probabilities.html"),inline_css = TRUE)
 writeLines(as.character(gt::as_latex(transition_probability_gt_60)),file.path(results_directory_60,"TABLE_4_transition_probabilities.tex"))
+
+
+
+#------------------------------------------------------------------------------- STEP 6: residual temporal and spatial autocorrelation diagnostics ----
+#' **Steps:**
+#' (i) generate DHARMa pseudo-residuals for the three final models;
+#' (ii) test temporal autocorrelation within each individual and burst at lags
+#' of 20, 40 and 60 minutes;
+#' (iii) count, for each lag, the individuals whose residuals are positively
+#' autocorrelated after a Benjamini-Hochberg correction;
+#' (iv) aggregate residuals within 1-km spatial cells and calculate Moran's I
+#' separately for each individual, with the same correction;
+#' (v) TABLE S3: export the diagnostics as HTML and LaTeX
+
+
+# Parameters ----
+n_dharma_simulations_60 <- 1000L
+temporal_lags_60 <- 1:3
+nominal_interval_min_60 <- 20
+temporal_tolerance_min_60 <- 5
+minimum_pairs_60 <- 10L
+spatial_grid_size_m_60 <- 1000
+spatial_k_neighbours_60 <- 4L
+n_spatial_permutations_60 <- 999L
+significance_level_60 <- 0.05
+
+# 6.1 Generate DHARMa pseudo-residuals ----
+#' We reproject in meters to applied later a grid of 1km2
+backbone_process_data_60 <- lapply(backbone_process_data_60,function(data) {
+  coordinates_3035 <- sf::st_coordinates(sf::st_transform(sf::st_as_sf(as.data.frame(data)[,c("lon","lat")],coords = c("lon","lat"),crs = 4326),3035))
+  dplyr::mutate(data,x_3035 = coordinates_3035[,1],y_3035 = coordinates_3035[,2])})
+
+#' Simulated probabilities 
+simulate_weighted_binary_DHARMa_60 <- function(model,n_simulations,seed) {
+  fitted_probability <- as.numeric(stats::fitted(model))
+  set.seed(seed)
+  DHARMa::createDHARMa(simulatedResponse = replicate(n_simulations,stats::rbinom(length(fitted_probability),1L,fitted_probability)),observedResponse = stats::model.response(stats::model.frame(model)),fittedPredictedResponse = fitted_probability,integerResponse = TRUE)}
+
+dharma_residuals_60 <- stats::setNames(lapply(seq_along(final_models_60),function(i) {
+  simulate_weighted_binary_DHARMa_60(final_models_60[[i]],n_dharma_simulations_60,20260724L + i)}),names(final_models_60))
+
+residual_data_60 <- dplyr::bind_rows(lapply(names(final_models_60),function(process_name) {
+  backbone_process_data_60[[process_name]] %>%
+    dplyr::transmute(process = process_name,individual_id,burst_id,timestamp = as.POSIXct(timestamp,tz = "UTC"),x_3035,y_3035,residual_normal = stats::qnorm(pmin(pmax(dharma_residuals_60[[process_name]]$scaledResiduals,1e-6),1 - 1e-6)))}))
+
+# 6.2 Temporal autocorrelation within each individual and burst ----
+temporal_pairs_60 <- dplyr::bind_rows(lapply(temporal_lags_60,function(lag_value) {
+  residual_data_60 %>%
+    dplyr::arrange(process,individual_id,burst_id,timestamp) %>%
+    dplyr::group_by(process,individual_id,burst_id) %>%
+    dplyr::mutate(residual_previous = dplyr::lag(residual_normal,lag_value),time_lag_min = as.numeric(difftime(timestamp,dplyr::lag(timestamp,lag_value),units = "mins"))) %>%
+    dplyr::ungroup() %>%
+    dplyr::filter(!is.na(residual_previous),abs(time_lag_min - lag_value * nominal_interval_min_60) <= temporal_tolerance_min_60 * sqrt(lag_value)) %>%
+    dplyr::mutate(lag = lag_value)}))
+
+# 6.3 One test per individual and lag, corrected for multiple comparisons ----
+temporal_by_individual_60 <- temporal_pairs_60 %>%
+  dplyr::group_by(process,lag,individual_id) %>%
+  dplyr::filter(dplyr::n() >= minimum_pairs_60,stats::sd(residual_normal) > 0,stats::sd(residual_previous) > 0) %>%
+  dplyr::summarise(correlation = stats::cor(residual_previous,residual_normal),p_value = stats::cor.test(residual_previous,residual_normal,alternative = "greater")$p.value,.groups = "drop") %>%
+  dplyr::group_by(process,lag) %>%
+  dplyr::mutate(positive_autocorrelation = stats::p.adjust(p_value,method = "BH") < significance_level_60) %>%
+  dplyr::ungroup()
+
+temporal_summary_60 <- temporal_by_individual_60 %>%
+  dplyr::group_by(process,lag) %>%
+  dplyr::summarise(result = sprintf("r = %.3f (%d/%d)",stats::median(correlation),sum(positive_autocorrelation),dplyr::n()),.groups = "drop") %>%
+  dplyr::mutate(lag = paste0("lag_",lag * nominal_interval_min_60)) %>%
+  tidyr::pivot_wider(names_from = lag,values_from = result)
+
+# 6.4 Spatial autocorrelation within each individual ----
+#' Residuals are averaged within individual x 1-km cell, so repeated
+#' locations at the same place do not inflate Moran's I.
+spatial_cell_residuals_60 <- residual_data_60 %>%
+  dplyr::mutate(cell_x = floor(x_3035 / spatial_grid_size_m_60),cell_y = floor(y_3035 / spatial_grid_size_m_60)) %>%
+  dplyr::group_by(process,individual_id,cell_x,cell_y) %>%
+  dplyr::summarise(x = mean(x_3035),y = mean(y_3035),residual = mean(residual_normal),.groups = "drop")
+
+calculate_individual_moran_60 <- function(data) {
+  if(nrow(data) < 6L || stats::sd(data$residual) == 0) return(tibble::tibble(moran_I = NA_real_,p_value = NA_real_))
+  spatial_weights <- spdep::nb2listw(spdep::knn2nb(spdep::knearneigh(cbind(data$x,data$y),k = min(spatial_k_neighbours_60,nrow(data) - 1L))),style = "W",zero.policy = TRUE)
+  moran_test <- spdep::moran.mc(data$residual,spatial_weights,nsim = n_spatial_permutations_60,alternative = "greater",zero.policy = TRUE)
+  tibble::tibble(moran_I = as.numeric(moran_test$statistic),p_value = moran_test$p.value)}
+
+set.seed(20260724L)
+spatial_by_individual_60 <- spatial_cell_residuals_60 %>%
+  dplyr::group_by(process,individual_id) %>%
+  dplyr::group_modify(~ calculate_individual_moran_60(.x)) %>%
+  dplyr::ungroup() %>%
+  dplyr::filter(is.finite(moran_I)) %>%
+  dplyr::group_by(process) %>%
+  dplyr::mutate(positive_autocorrelation = stats::p.adjust(p_value,method = "BH") < significance_level_60) %>%
+  dplyr::ungroup()
+
+spatial_summary_60 <- spatial_by_individual_60 %>%
+  dplyr::group_by(process) %>%
+  dplyr::summarise(spatial = sprintf("I = %.3f (%d/%d)",stats::median(moran_I),sum(positive_autocorrelation),dplyr::n()),.groups = "drop")
+
+
+# TABLE S3: residual autocorrelation ----
+autocorrelation_table_data_60 <- temporal_summary_60 %>%
+  dplyr::left_join(spatial_summary_60,by = "process") %>%
+  dplyr::mutate(process = factor(process,levels = names(final_models_60),labels = unname(process_labels_60[names(final_models_60)]))) %>%
+  dplyr::arrange(process)
+
+autocorrelation_gt_60 <- autocorrelation_table_data_60 %>%
+  gt::gt() %>%
+  gt::tab_spanner(label = "Temporal autocorrelation",columns = dplyr::starts_with("lag_")) %>%
+  gt::cols_label(process = "Model",lag_20 = "20 min",lag_40 = "40 min",lag_60 = "60 min",spatial = gt::md("Spatial autocorrelation<br>(1-km cells)")) %>%
+  gt::cols_align(align = "left",columns = process) %>%
+  gt::cols_align(align = "center",columns = -process) %>%
+  gt::tab_style(style = list(gt::cell_fill(color = "#ECECF8"),gt::cell_text(weight = "bold")),locations = list(gt::cells_column_labels(),gt::cells_column_spanners())) %>%
+  gt::tab_options(table.font.size = gt::px(14),heading.title.font.size = gt::px(17),data_row.padding = gt::px(7))
+  
+print(autocorrelation_gt_60)
+gt::gtsave(autocorrelation_gt_60,file.path(results_directory_60,"TABLE_S3_residual_autocorrelation.html"),inline_css = TRUE)
+writeLines(as.character(gt::as_latex(autocorrelation_gt_60)),file.path(results_directory_60,"TABLE_S3_residual_autocorrelation.tex"))
+
+
+
+#------------------------------------------------------------------------------- STEP 7: one-sided tests and power for landing to feed and landing to rest ----
+#' **Note:** we predicted that settlement density reduces landings followed by feeding, P(A→F), and landings
+#' followed by resting, P(A→R). Each prediction is tested on its own with a one-sided test (H1: the Q95-Q05
+#' log-odds of the transition is below 0). Both transitions combine the two ACC models (chain rule of STEP 5),
+#' so their standard error is obtained with the delta method on the two independent blocks of fixed effects.
+#' The power of each test depends on the true effect of the feeding versus resting model: the power is
+#' simulated for several values of that effect, the landing model keeping its estimated coefficients.
+#' The two models are simulated separately on their own transitions, which is valid because the likelihood
+#' of the three-state transition factorises into the two binomial likelihoods.
+#'
+#' **Steps:**
+#' (i) one-sided tests of the observed P(A→F) and P(A→R) effects of the reference eagle of STEP 5;
+#' (ii) landing model: simulated responses and refits, shared by all scenarios;
+#' (iii) feeding versus resting model: simulated responses and refits for each target effect, one-sided
+#'       tests of P(A→F) and P(A→R); power = share of simulations in which each decrease is detected;
+#' (iv) TABLE S3: observed tests and power, HTML and LaTeX
+
+
+# Parameters ----
+landing_process_60 <- "ACC_aerial_vs_terrestrial"
+terrestrial_process_60 <- "ACC_feeding_vs_resting"
+target_feeding_vs_resting_60 <- c(0,-0.10,-0.20,-0.30)   # Q95-Q05 log-odds of the feeding versus resting model; 0 = feeding and resting reduced only through landing
+n_power_simulations_60 <- 300L   # use 50L for a test run
+n_power_cores_60 <- max(1L,parallel::detectCores() - 1L)
+one_sided_alpha_60 <- 0.05
+finite_difference_step_60 <- 1e-5
+acc_transition_labels_60 <- c(feeding = "P(A→F)",resting = "P(A→R)")
+
+landing_model_60 <- final_models_60[[landing_process_60]]
+terrestrial_model_60 <- final_models_60[[terrestrial_process_60]]
+hfi_difference_z_terrestrial_60 <- hfi_contrast_scaling_60$hfi_q95_q05_difference_z[hfi_contrast_scaling_60$process == terrestrial_process_60 & hfi_contrast_scaling_60$hfi_variable == final_hfi_variable_60][[1]]
+
+# 7.1 One-sided tests of P(A→F) and P(A→R) ----
+#' Q95-Q05 log-odds of the two transitions of the reference eagle (reference_matrices_60 from STEP 5)
+acc_transition_log_odds_60 <- function(beta_landing,beta_terrestrial) {
+  probabilities <- lapply(c(Q05 = "Q05",Q95 = "Q95"),function(level) {
+    p_aerial <- stats::plogis(as.vector(reference_matrices_60[[landing_process_60]][[level]] %*% beta_landing))
+    p_feeding_given <- stats::plogis(as.vector(reference_matrices_60[[terrestrial_process_60]][[level]] %*% beta_terrestrial))
+    c(feeding = (1 - p_aerial) * p_feeding_given,resting = (1 - p_aerial) * (1 - p_feeding_given))})
+  stats::qlogis(probabilities$Q95) - stats::qlogis(probabilities$Q05)}
+
+#' Delta method: SE^2 = g_landing' V_landing g_landing + g_terrestrial' V_terrestrial g_terrestrial, the
+#' gradients g being computed by finite differences
+one_sided_tests_60 <- function(beta_landing,vcov_landing,beta_terrestrial,vcov_terrestrial) {
+  estimate <- acc_transition_log_odds_60(beta_landing,beta_terrestrial)
+  gradient_landing <- sapply(seq_along(beta_landing),function(j) {shifted <- beta_landing; shifted[j] <- shifted[j] + finite_difference_step_60; (acc_transition_log_odds_60(shifted,beta_terrestrial) - estimate) / finite_difference_step_60})
+  gradient_terrestrial <- sapply(seq_along(beta_terrestrial),function(j) {shifted <- beta_terrestrial; shifted[j] <- shifted[j] + finite_difference_step_60; (acc_transition_log_odds_60(beta_landing,shifted) - estimate) / finite_difference_step_60})
+  standard_error <- sqrt(rowSums((gradient_landing %*% vcov_landing) * gradient_landing) + rowSums((gradient_terrestrial %*% vcov_terrestrial) * gradient_terrestrial))
+  tibble::tibble(transition = names(estimate),log_odds = unname(estimate),upper_bound = unname(estimate + stats::qnorm(1 - one_sided_alpha_60) * standard_error),p_value = unname(stats::pnorm(estimate / standard_error)))}
+
+observed_acc_tests_60 <- one_sided_tests_60(lme4::fixef(landing_model_60),as.matrix(stats::vcov(landing_model_60)),lme4::fixef(terrestrial_model_60),as.matrix(stats::vcov(terrestrial_model_60)))
+print(observed_acc_tests_60)
+
+# 7.2 Simulation and refit functions ----
+#' Responses drawn as Bernoulli events by hand (the weights are not numbers of trials), with new individual
+#' intercepts drawn from the estimated variance; lme4::refit() keeps the data, weights and formula.
+simulate_response_60 <- function(model,coefficients) {
+  design <- lme4::getME(model,"X")
+  individual <- lme4::getME(model,"flist")$individual_id
+  intercept_sd <- attr(lme4::VarCorr(model)$individual_id,"stddev")[[1]]
+  stats::rbinom(nrow(design),1L,stats::plogis(as.vector(design %*% coefficients) + stats::rnorm(nlevels(individual),0,intercept_sd)[as.integer(individual)]))}
+
+refit_coefficients_60 <- function(model,response) {
+  tryCatch({refitted <- suppressWarnings(lme4::refit(model,newresp = response)); list(beta = lme4::fixef(refitted),vcov = as.matrix(stats::vcov(refitted)))},error = function(e) NULL)}
+
+#' Parallel random streams, so that the result is reproducible (this changes the random generator for the rest of the session)
+RNGkind("L'Ecuyer-CMRG")
+set.seed(20261201)
+power_start_60 <- Sys.time()
+
+# 7.3 Landing model: one simulation per replicate, shared by all scenarios ----
+landing_refits_60 <- parallel::mclapply(seq_len(n_power_simulations_60),function(i) refit_coefficients_60(landing_model_60,simulate_response_60(landing_model_60,lme4::fixef(landing_model_60))),mc.cores = n_power_cores_60)
+
+# 7.4 Feeding versus resting model: one set of simulations per target effect ----
+acc_power_60 <- dplyr::bind_rows(lapply(target_feeding_vs_resting_60,function(target) {
+  true_terrestrial <- lme4::fixef(terrestrial_model_60)
+  true_terrestrial[[final_hfi_term_60]] <- target / hfi_difference_z_terrestrial_60
+  true_effects <- acc_transition_log_odds_60(lme4::fixef(landing_model_60),true_terrestrial)
+  detections <- do.call(rbind,parallel::mclapply(seq_len(n_power_simulations_60),function(i) {
+    terrestrial_refit <- refit_coefficients_60(terrestrial_model_60,simulate_response_60(terrestrial_model_60,true_terrestrial))
+    if(is.null(terrestrial_refit) || is.null(landing_refits_60[[i]])) return(c(feeding = NA,resting = NA))
+    tests <- one_sided_tests_60(landing_refits_60[[i]]$beta,landing_refits_60[[i]]$vcov,terrestrial_refit$beta,terrestrial_refit$vcov)
+    stats::setNames(tests$upper_bound < 0,tests$transition)},mc.cores = n_power_cores_60))
+  tibble::tibble(target_feeding_vs_resting = target,transition = c("feeding","resting"),true_log_odds = unname(true_effects[c("feeding","resting")]),
+                 n_simulations = unname(colSums(!is.na(detections))[c("feeding","resting")]),power = unname(colMeans(detections,na.rm = TRUE)[c("feeding","resting")]))})) %>%
+  dplyr::mutate(power_low = pmax(0,power - 1.96 * sqrt(power * (1 - power) / n_simulations)),power_high = pmin(1,power + 1.96 * sqrt(power * (1 - power) / n_simulations)))
+Sys.time() - power_start_60
+print(acc_power_60,n = Inf)
+
+
+# TABLE S3: one-sided tests and power for P(A→F) and P(A→R) ----
+#' One block per transition: the observed decrease with its one-sided p-value, then the power to detect a
+#' decrease for each simulated true effect (sorted from the smallest to the largest decrease)
+acc_power_table_data_60 <- dplyr::bind_rows(
+  tibble::tibble(transition = observed_acc_tests_60$transition,row = "Observed",order = 0,effect = sprintf("%+.3f",observed_acc_tests_60$log_odds),result = sprintf("one-sided p = %.3f",observed_acc_tests_60$p_value)),
+  tibble::tibble(transition = acc_power_60$transition,row = "Simulated true effect",order = -acc_power_60$true_log_odds,effect = sprintf("%+.3f",acc_power_60$true_log_odds),result = sprintf("power = %.2f [%.2f; %.2f]",acc_power_60$power,acc_power_60$power_low,acc_power_60$power_high))) %>%
+  dplyr::mutate(section = dplyr::if_else(transition == "feeding","Landing followed by feeding, P(A→F)","Landing followed by resting, P(A→R)")) %>%
+  dplyr::arrange(section,order) %>%
+  dplyr::select(section,row,effect,result)
+
+acc_power_gt_60 <- acc_power_table_data_60 %>%
+  gt::gt(groupname_col = "section") %>%
+  gt::cols_label(row = "",effect = gt::md("Change in log-odds<br>from Q05 to Q95"),result = gt::md("One-sided p-value<br>or power [95% CI]")) %>%
+  gt::cols_align(align = "left",columns = row) %>%
+  gt::cols_align(align = "center",columns = c(effect,result)) %>%
+  gt::tab_style(style = list(gt::cell_fill(color = "#ECECF8"),gt::cell_text(weight = "bold")),locations = gt::cells_column_labels()) %>%
+  gt::tab_style(style = list(gt::cell_fill(color = "#F4F4FA"),gt::cell_text(weight = "bold")),locations = gt::cells_row_groups()) %>%
+  gt::tab_options(table.font.size = gt::px(14),heading.title.font.size = gt::px(17),data_row.padding = gt::px(7),row_group.padding = gt::px(8))
+  
+
+print(acc_power_gt_60)
+gt::gtsave(acc_power_gt_60,file.path(results_directory_60,"TABLE_S3_feeding_resting_power.html"),inline_css = TRUE)
+writeLines(as.character(gt::as_latex(acc_power_gt_60)),file.path(results_directory_60,"TABLE_S3_feeding_resting_power.tex"))
